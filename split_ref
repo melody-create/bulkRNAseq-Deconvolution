@@ -1,0 +1,622 @@
+
+###############################################################################
+# MuSiC deconvolution: Chd7 CHARGE zebrafish bulk head RNA-seq
+#
+# Reference: Daniocell2023_SeuratV4.rds
+# Input: 3d_cts.csv, 3d_coldata.csv, 5d_cts.csv, 5d_coldata.csv
+#
+# Analyses:
+#   1. 3 dpf and 5 dpf independently
+#   2. Eye and other head tissues retained
+#   3. MuSiC at class and cluster levels
+#   4. Neural-only proportions
+#
+# Reference expression:
+#   - Uses raw RNA counts when available.
+#   - Otherwise checks normalized RNA data.
+#   - Reconstructs approximate counts from standard LogNormalize data.
+#
+###############################################################################
+
+
+#### STEP 0 — SETUP ###########################################################
+
+dl_dir <- "C:/"
+
+bulk_dir <- paste0(
+  "G:/"
+)
+
+out_dir <- file.path(dirname(bulk_dir), "MuSiC_output_Seurat")
+
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+setwd(out_dir)
+
+seurat_file <- file.path(
+  dl_dir,
+  "Daniocell2023_SeuratV4.rds"
+)
+
+# Metadata columns in Daniocell.
+assay_name <- "RNA"
+meta_cluster_col <- "cluster"
+tissue_col <- "subset.full"
+stage_col <- "hpf"
+sample_col <- "sample"
+
+# Standard Seurat LogNormalize scale factor.
+norm_scale_factor <- 10000
+
+# NA = automatically check whether normalized data look log1p transformed.
+# TRUE = force log1p interpretation.
+# FALSE = force linear normalized expression interpretation.
+expression_is_log1p <- NA
+
+# Reference preparation settings.
+min_cells_per_cluster <- 25
+min_samples_per_cluster <- 2
+
+# Maximum reference cells used per MuSiC group.
+max_cells_per_cluster <- 1000
+
+# Rebuild reference objects every time the script is run.
+rebuild_reference <- TRUE
+
+ages <- c("3d", "5d")
+
+stage_values <- list(
+  "3d" = c(72, 72),
+  "5d" = c(120, 120)
+)
+
+
+#### STEP 1 — INSTALL AND LOAD PACKAGES #######################################
+
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+
+if (!requireNamespace("devtools", quietly = TRUE))
+  install.packages("devtools")
+
+cran_pkgs <- c(
+  "Matrix",
+  "dplyr",
+  "tidyr",
+  "readr",
+  "tibble",
+  "ggplot2",
+  "patchwork",
+  "MCMCpack",
+  "nnls"
+)
+
+bioc_pkgs <- c(
+  "Seurat",
+  "SingleCellExperiment",
+  "SummarizedExperiment",
+  "S4Vectors",
+  "Biobase",
+  "AnnotationDbi",
+  "org.Dr.eg.db",
+  "TOAST"
+)
+
+missing_cran <- setdiff(
+  cran_pkgs,
+  rownames(installed.packages())
+)
+
+if (length(missing_cran))
+  install.packages(missing_cran)
+
+missing_bioc <- setdiff(
+  bioc_pkgs,
+  rownames(installed.packages())
+)
+
+if (length(missing_bioc))
+  BiocManager::install(missing_bioc, update = FALSE)
+
+if (!requireNamespace("MuSiC", quietly = TRUE)) {
+  devtools::install_github(
+    "xuranw/MuSiC",
+    repos = BiocManager::repositories(),
+    upgrade = "never"
+  )
+}
+
+suppressPackageStartupMessages({
+  
+  library(Seurat)
+  library(MuSiC)
+  library(Matrix)
+  library(SingleCellExperiment)
+  library(S4Vectors)
+  library(dplyr)
+  library(tidyr)
+  library(readr)
+  library(tibble)
+  library(ggplot2)
+  library(patchwork)
+  library(org.Dr.eg.db)
+  library(AnnotationDbi)
+  
+})
+
+
+#### STEP 2 — LOAD SEURAT REFERENCE ###########################################
+
+if (!file.exists(seurat_file))
+  stop("Cannot find Seurat reference: ", seurat_file)
+
+message("\nLoading Daniocell reference...")
+
+ref_seurat <- readRDS(seurat_file)
+
+message("Seurat object:")
+print(ref_seurat)
+
+message("Available assays:")
+print(Seurat::Assays(ref_seurat))
+
+message("Metadata columns:")
+print(names(ref_seurat@meta.data))
+
+
+# ------------------------------------------------------------
+# Reconstruct approximate counts from Seurat LogNormalize data
+# ------------------------------------------------------------
+
+# Confirm the original normalization settings
+norm_cmd <- ref_seurat@commands$NormalizeData.RNA
+
+stopifnot(
+  norm_cmd@params$normalization.method == "LogNormalize",
+  norm_cmd@params$scale.factor == 10000
+)
+
+# Extract normalized expression and original library sizes
+norm_data <- GetAssayData(
+  ref_seurat,
+  assay = "RNA",
+  layer = "data"
+)
+
+lib_sizes <- ref_seurat$nCount_RNA
+
+# Check that the inputs are compatible
+stopifnot(
+  ncol(norm_data) == length(lib_sizes),
+  all(is.finite(lib_sizes)),
+  all(lib_sizes > 0)
+)
+
+# Reverse LogNormalize to estimate counts
+pseudo_counts <- norm_data
+
+pseudo_counts@x <- round(
+  expm1(pseudo_counts@x) *
+    rep(lib_sizes, diff(pseudo_counts@p)) / 10000
+)
+
+pseudo_counts <- Matrix::drop0(pseudo_counts)
+
+# Basic checks
+stopifnot(
+  all(is.finite(pseudo_counts@x)),
+  all(pseudo_counts@x >= 0),
+  ncol(pseudo_counts) == ncol(ref_seurat)
+)
+
+message("Approximate counts reconstructed successfully.")
+print(dim(pseudo_counts))
+
+
+# Basic checks without allocating a large temporary vector
+cat("Matrix dimensions:", dim(pseudo_counts), "\n")
+cat("Number of nonzero entries:", length(pseudo_counts@x), "\n")
+
+# Check dimensions
+stopifnot(
+  nrow(pseudo_counts) == nrow(ref_seurat),
+  ncol(pseudo_counts) == ncol(ref_seurat)
+)
+
+# Check cell names and order
+stopifnot(
+  identical(colnames(pseudo_counts), colnames(ref_seurat))
+)
+
+# Inspect a small sample of reconstructed values
+set.seed(123)
+sample_values <- pseudo_counts@x[
+  sample.int(length(pseudo_counts@x),
+             min(10000, length(pseudo_counts@x)))
+]
+
+print(summary(sample_values))
+
+# Check for invalid values
+cat("Any non-finite values:", any(!is.finite(sample_values)), "\n")
+cat("Any negative values:", any(sample_values < 0), "\n")
+
+
+# Check metadata columns.
+
+needed_meta <- c(
+  meta_cluster_col,
+  tissue_col,
+  stage_col,
+  sample_col
+)
+
+if (!all(needed_meta %in% names(ref_seurat@meta.data))) {
+  
+  stop(
+    "Missing metadata columns: ",
+    paste(
+      setdiff(needed_meta, names(ref_seurat@meta.data)),
+      collapse = ", "
+    ),
+    "\nAvailable columns: ",
+    paste(names(ref_seurat@meta.data), collapse = ", ")
+  )
+  
+}
+
+md_all <- ref_seurat@meta.data
+
+md_all <- md_all[colnames(ref_seurat), , drop = FALSE]
+
+md_all[[stage_col]] <- suppressWarnings(
+  as.numeric(as.character(md_all[[stage_col]]))
+)
+
+md_all[[meta_cluster_col]] <- as.character(
+  md_all[[meta_cluster_col]]
+)
+
+md_all[[tissue_col]] <- as.character(
+  md_all[[tissue_col]]
+)
+
+md_all[[sample_col]] <- as.character(
+  md_all[[sample_col]]
+)
+
+md_all$tissue_clean <- tolower(
+  trimws(md_all[[tissue_col]])
+)
+
+message("\nStage distribution:")
+print(sort(table(md_all[[stage_col]]), decreasing = TRUE))
+
+message("\nTissue distribution:")
+print(sort(table(md_all$tissue_clean), decreasing = TRUE))
+
+message("\nReference sample count:")
+print(length(unique(md_all[[sample_col]])))
+
+
+#### STEP 3 — EXTRACT EXPRESSION DATA #########################################
+
+if (!assay_name %in% Seurat::Assays(ref_seurat)) {
+  stop("RNA assay not found.")
+}
+
+message("\nChecking RNA expression data...")
+
+# First attempt: raw counts.
+
+cnt_all <- pseudo_counts
+
+cnt_all <- methods::as(cnt_all, "dgCMatrix")
+
+use_counts <- Matrix::nnzero(cnt_all) > 0
+
+if (use_counts) {
+  
+  # ------------------------------------------------------------
+  # Use previously reconstructed approximate counts
+  # ------------------------------------------------------------
+  
+  message("Using previously reconstructed approximate counts.")
+  
+  cnt_all <- pseudo_counts
+  
+  # Keep sparse matrix format
+  if (!inherits(cnt_all, "dgCMatrix")) {
+    cnt_all <- methods::as(cnt_all, "dgCMatrix")
+  }
+  
+  # Lightweight dimension and alignment checks
+  stopifnot(
+    identical(rownames(cnt_all), rownames(ref_seurat)),
+    identical(colnames(cnt_all), colnames(ref_seurat))
+  )
+  
+  # Check a random sample instead of the entire matrix
+  set.seed(123)
+  
+  sample_values <- cnt_all@x[
+    sample.int(
+      length(cnt_all@x),
+      min(10000, length(cnt_all@x))
+    )
+  ]
+  
+  stopifnot(
+    all(is.finite(sample_values)),
+    all(sample_values >= 0)
+  )
+  
+  message("Approximate count matrix ready.")
+  message("Dimensions: ", paste(dim(cnt_all), collapse = " x "))
+  message("Nonzero entries: ", length(cnt_all@x))
+}
+
+cnt_all <- methods::as(cnt_all, "dgCMatrix")
+
+message("Expression matrix dimensions:")
+print(dim(cnt_all))
+
+message("Nonzero expression values:")
+print(Matrix::nnzero(cnt_all))
+
+
+
+#### STEP 4 — PREPARE AGE-SPECIFIC REFERENCES ###############################
+
+# Retain broad head tissue representation.
+# This prevents non-neural bulk expression from being forced into neural types.
+
+keep_tissues <- c(
+  "neural",
+  "glial",
+  "eye",
+  "otic",
+  "mesenchyme",
+  "epidermis",
+  "muscle",
+  "pigment",
+  "periderm",
+  "mural",
+  "hematopoietic",
+  "endoderm",
+  "taste",
+  "ionocytes"
+)
+
+neural_tissues <- c("neural", "glial", "eye")
+
+# ------------------------------------------------------------
+# Validate metadata and expression matrix alignment
+# ------------------------------------------------------------
+
+if (!identical(rownames(md_all), colnames(cnt_all))) {
+  stop(
+    "Cell order mismatch: md_all rows do not match cnt_all columns."
+  )
+}
+
+if (anyDuplicated(rownames(md_all))) {
+  stop("Duplicate cell names found in metadata.")
+}
+
+# Convert developmental stage to numeric for filtering.
+stage_hpf <- suppressWarnings(
+  as.numeric(as.character(md_all[[stage_col]]))
+)
+
+if (all(is.na(stage_hpf))) {
+  stop("Could not convert developmental stage metadata to numeric.")
+}
+
+# Check tissue annotations.
+message("\nTissues not found in reference:")
+print(setdiff(keep_tissues, unique(na.omit(md_all$tissue_clean))))
+
+message("\nOther observed tissues:")
+print(setdiff(unique(na.omit(md_all$tissue_clean)), keep_tissues))
+
+if (!any(md_all$tissue_clean %in% keep_tissues, na.rm = TRUE)) {
+  stop("No configured tissues found.")
+}
+
+# ------------------------------------------------------------
+# Define output reference files
+# ------------------------------------------------------------
+
+ref_files <- setNames(
+  file.path(
+    out_dir,
+    c(
+      "Seurat_3dpf_reference.rds",
+      "Seurat_5dpf_reference.rds"
+    )
+  ),
+  ages
+)
+
+# ------------------------------------------------------------
+# Prepare each age-specific reference
+# ------------------------------------------------------------
+
+if (rebuild_reference) {
+  
+  for (a in ages) {
+    
+    message("\nPreparing ", a, " reference...")
+    
+    hpf <- stage_values[[a]]
+    
+    # Select cells by developmental stage and tissue.
+    keep <- which(
+      !is.na(stage_hpf) &
+        stage_hpf >= hpf[1] &
+        stage_hpf <= hpf[2] &
+        md_all$tissue_clean %in% keep_tissues
+    )
+    
+    message("Selected cells before QC: ", length(keep))
+    
+    if (!length(keep)) {
+      stop("No cells selected for ", a)
+    }
+    
+    # Use cell names to preserve exact alignment.
+    cells_keep <- rownames(md_all)[keep]
+    
+    md_sub <- md_all[cells_keep, , drop = FALSE]
+    
+    # Subset sparse expression matrix to the same cells.
+    cnt_sub <- cnt_all[, cells_keep, drop = FALSE]
+    
+    stopifnot(
+      identical(rownames(md_sub), colnames(cnt_sub))
+    )
+    
+    # Add standardized cluster and sample identifiers.
+    md_sub$cluster_label <- as.character(
+      md_sub[[meta_cluster_col]]
+    )
+    
+    md_sub$sample_id <- as.character(
+      md_sub[[sample_col]]
+    )
+    
+    # Remove cells with missing cluster/sample information.
+    valid <- !is.na(md_sub$cluster_label) &
+      md_sub$cluster_label != "" &
+      !is.na(md_sub$sample_id) &
+      md_sub$sample_id != ""
+    
+    valid_cells <- rownames(md_sub)[valid]
+    
+    md_sub <- md_sub[valid_cells, , drop = FALSE]
+    cnt_sub <- cnt_sub[, valid_cells, drop = FALSE]
+    
+    if (!ncol(cnt_sub)) {
+      stop("No cells with valid cluster/sample information for ", a)
+    }
+    
+    # --------------------------------------------------------
+    # Cluster QC
+    # --------------------------------------------------------
+    
+    tab <- md_sub %>%
+      count(cluster_label, name = "n_cells") %>%
+      left_join(
+        md_sub %>%
+          distinct(cluster_label, sample_id) %>%
+          count(cluster_label, name = "n_samples"),
+        by = "cluster_label"
+      )
+    
+    good <- tab$cluster_label[
+      tab$n_cells >= min_cells_per_cluster &
+        tab$n_samples >= min_samples_per_cluster
+    ]
+    
+    message(
+      "Retaining ", length(good),
+      " of ", nrow(tab), " clusters."
+    )
+    
+    write_csv(
+      tab,
+      file.path(
+        out_dir,
+        paste0("reference_QC_clusters_", a, ".csv")
+      )
+    )
+    
+    # Retain cells belonging to QC-passing clusters.
+    keep2 <- md_sub$cluster_label %in% good
+    
+    qc_cells <- rownames(md_sub)[keep2]
+    
+    md_sub <- md_sub[qc_cells, , drop = FALSE]
+    cnt_sub <- cnt_sub[, qc_cells, drop = FALSE]
+    
+    if (!ncol(cnt_sub)) {
+      stop("No cells remain after cluster QC for ", a)
+    }
+    
+    # Verify cell alignment after QC.
+    stopifnot(
+      identical(rownames(md_sub), colnames(cnt_sub))
+    )
+    
+    # Verify independent sample representation.
+    n_samples_total <- length(unique(md_sub$sample_id))
+    
+    message("Independent reference samples retained: ", n_samples_total)
+    
+    if (n_samples_total < 2) {
+      stop("Fewer than two reference samples remain for ", a)
+    }
+    
+    # --------------------------------------------------------
+    # Save sample/cluster representation
+    # --------------------------------------------------------
+    
+    sample_cluster <- md_sub %>%
+      distinct(sample_id, cluster_label) %>%
+      count(cluster_label, name = "n_samples")
+    
+    write_csv(
+      sample_cluster,
+      file.path(
+        out_dir,
+        paste0("reference_cluster_sample_support_", a, ".csv")
+      )
+    )
+    
+    # --------------------------------------------------------
+    # Report retained tissue and sample distributions
+    # --------------------------------------------------------
+    
+    message("\nRetained cells by tissue:")
+    print(sort(table(md_sub$tissue_clean), decreasing = TRUE))
+    
+    message("\nRetained cells by sample:")
+    print(sort(table(md_sub$sample_id), decreasing = TRUE))
+    
+    message("\nRetained cells: ", ncol(cnt_sub))
+    message("Retained genes: ", nrow(cnt_sub))
+    message("Retained clusters: ", length(unique(md_sub$cluster_label)))
+    
+    # --------------------------------------------------------
+    # Save reference
+    # --------------------------------------------------------
+    
+    saveRDS(
+      list(
+        counts = cnt_sub,
+        metadata = md_sub
+      ),
+      ref_files[[a]],
+      compress = FALSE
+    )
+    
+    message(
+      "\nSaved ", a, " reference: ",
+      nrow(cnt_sub), " genes x ",
+      ncol(cnt_sub), " cells."
+    )
+    
+    rm(cnt_sub, md_sub, tab, sample_cluster)
+    gc()
+    
+  }
+  
+}
+
+# ------------------------------------------------------------
+# Release original Seurat object and full expression matrix
+# ------------------------------------------------------------
+
+rm(ref_seurat, cnt_all, md_all, stage_hpf)
+gc()
+
