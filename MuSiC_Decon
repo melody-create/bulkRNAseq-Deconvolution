@@ -1,0 +1,840 @@
+
+############################################################
+# MuSiC deconvolution: Chd7 CHARGE zebrafish bulk head RNA-seq
+# First pass: broad tissue composition
+#
+# Ages: 3 dpf and 5 dpf
+# Conditions: WT, HT, MUT
+# Reference: Daniocell 2023, prepared previously
+#
+# Reference objects expected:
+#   Seurat_3dpf_reference.rds
+#   Seurat_5dpf_reference.rds
+#
+# Each reference RDS contains:
+#   $counts    sparse gene x cell count matrix
+#   $metadata  cell metadata, including:
+#                tissue_clean
+#                cluster_label
+#                sample_id
+#
+# Bulk inputs expected:
+#   3d_cts.csv
+#   3d_coldata.csv
+#   5d_cts.csv
+#   5d_coldata.csv
+############################################################
+
+
+############################
+# 1. SETUP
+############################
+
+rm(list = ls())
+gc()
+
+set.seed(123)
+
+# Directories
+ref_dir <- file.path(
+  "G:/"
+)
+
+input_dir <- file.path(
+  "G:/"
+)
+
+out_dir <- file.path(
+  "G:/"
+)
+
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+ages <- c("3d", "5d")
+
+# Reference subsampling:
+# Maximum cells retained per cell type/cluster AND reference sample.
+max_cells_per_group <- 1000
+
+# Bulk metadata column containing the biological condition.
+bulk_condition_col <- "condition"
+
+# Set to NULL to automatically identify the bulk sample ID column.
+bulk_sample_col <- NULL
+
+# Reference metadata columns created during reference preparation.
+reference_tissue_col <- "tissue_clean"
+reference_cluster_col <- "cluster_label"
+reference_sample_col <- "sample_id"
+
+
+############################
+# 2. LOAD PACKAGES
+############################
+
+required_packages <- c(
+  "MuSiC",
+  "Seurat",
+  "SingleCellExperiment",
+  "SummarizedExperiment",
+  "Matrix",
+  "AnnotationDbi",
+  "org.Dr.eg.db",
+  "dplyr",
+  "tidyr",
+  "ggplot2",
+  "scales"
+)
+
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    stop("Package is not installed: ", pkg)
+  }
+}
+
+library(MuSiC)
+library(SingleCellExperiment)
+library(SummarizedExperiment)
+library(Matrix)
+library(AnnotationDbi)
+library(org.Dr.eg.db)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+
+############################
+# 3. LOAD SAVED REFERENCES
+############################
+
+message("\nLoading prepared reference objects...")
+
+ref_files <- list(
+  "3d" = file.path(ref_dir, "Seurat_3dpf_reference.rds"),
+  "5d" = file.path(ref_dir, "Seurat_5dpf_reference.rds")
+)
+
+references <- list()
+
+for (age in ages) {
+  
+  ref_file <- ref_files[[age]]
+  
+  if (!file.exists(ref_file)) {
+    stop("Reference file not found: ", ref_file)
+  }
+  
+  message("Loading ", age, " reference: ", ref_file)
+  
+  ref <- readRDS(ref_file)
+  
+  if (!all(c("counts", "metadata") %in% names(ref))) {
+    stop(
+      "Reference object for ", age,
+      " must contain both 'counts' and 'metadata'."
+    )
+  }
+  
+  cnt <- ref$counts
+  md <- as.data.frame(ref$metadata)
+  
+  if (!inherits(cnt, "Matrix")) {
+    stop("Reference counts for ", age, " are not a Matrix object.")
+  }
+  
+  if (!identical(colnames(cnt), rownames(md))) {
+    stop(
+      "Reference counts and metadata are not aligned for ",
+      age, ". Check cell names and ordering."
+    )
+  }
+  
+  required_md_cols <- c(
+    reference_tissue_col,
+    reference_cluster_col,
+    reference_sample_col
+  )
+  
+  missing_cols <- setdiff(required_md_cols, colnames(md))
+  
+  if (length(missing_cols) > 0) {
+    stop(
+      "Missing metadata columns in ", age, " reference: ",
+      paste(missing_cols, collapse = ", ")
+    )
+  }
+  
+  message(
+    age, " reference loaded: ",
+    nrow(cnt), " genes; ",
+    ncol(cnt), " cells; ",
+    length(unique(md[[reference_cluster_col]])), " clusters."
+  )
+  
+  references[[age]] <- list(
+    counts = cnt,
+    metadata = md
+  )
+  
+  rm(ref, cnt, md)
+  gc()
+}
+
+
+############################
+# 4. LOAD AND PROCESS BULK DATA
+############################
+
+
+read_bulk <- function(age) {
+  
+  message("\nReading bulk data for ", age, "...")
+  
+  # Read count matrix
+  cts_file <- file.path(input_dir, paste0(age, "_cts.csv"))
+  cts <- read.csv(
+    cts_file,
+    row.names = 1,
+    check.names = FALSE
+  )
+  
+  # Read sample metadata
+  cd_file <- file.path(input_dir, paste0(age, "_coldata.csv"))
+  cd <- read.csv(
+    cd_file,
+    row.names = 1,
+    check.names = FALSE
+  )
+  
+  # Convert counts to matrix
+  cts <- as.matrix(cts)
+  storage.mode(cts) <- "numeric"
+  
+  # Verify sample names
+  if (is.null(colnames(cts)) || is.null(rownames(cd))) {
+    stop("Missing sample names in counts or coldata for ", age)
+  }
+  
+  if (!setequal(colnames(cts), rownames(cd))) {
+    stop("Count matrix and coldata sample names do not match for ", age)
+  }
+  
+  # Reorder coldata to match count matrix
+  cd <- cd[colnames(cts), , drop = FALSE]
+  
+  # Explicitly use sample names from count matrix
+  cd$sample_id <- colnames(cts)
+  
+  # Confirm alignment
+  stopifnot(identical(colnames(cts), cd$sample_id))
+  
+  # Map Ensembl gene IDs to zebrafish gene symbols
+  genes <- sub("\\..*$", "", rownames(cts))
+  
+  gene_map <- AnnotationDbi::mapIds(
+    org.Dr.eg.db,
+    keys = genes,
+    column = "SYMBOL",
+    keytype = "ENSEMBL",
+    multiVals = "first"
+  )
+  
+  mapped <- !is.na(gene_map) & gene_map != ""
+  
+  cts <- cts[mapped, , drop = FALSE]
+  rownames(cts) <- gene_map[mapped]
+  
+  # Collapse duplicate gene symbols
+  cts <- rowsum(cts, group = rownames(cts), reorder = FALSE)
+  
+  # Set condition factor
+  cd$condition <- factor(
+    cd$condition,
+    levels = c("WT", "HT", "MUT")
+  )
+  
+  if (anyNA(cd$condition)) {
+    stop("Unexpected condition labels in ", age)
+  }
+  
+  message(
+    "Mapped bulk matrix: ",
+    nrow(cts), " genes x ",
+    ncol(cts), " samples."
+  )
+  
+  message("Samples by condition:")
+  print(table(cd$condition))
+  
+  return(list(
+    counts = cts,
+    coldata = cd
+  ))
+}
+
+
+
+bulk_data <- list()
+
+for (age in ages) {
+  bulk_data[[age]] <- read_bulk(age)
+}
+
+
+############################
+# 5. CHECK REFERENCE SAMPLE IDS
+############################
+
+message("\nReference sample IDs:")
+
+for (age in ages) {
+  
+  md <- references[[age]]$metadata
+  
+  message("\n", age, ":")
+  print(table(md[[reference_sample_col]]))
+  
+}
+
+# IMPORTANT:
+# MuSiC uses the reference sample IDs to account for variation
+# between reference biological samples.
+#
+# H/L suffixes in the Daniocell reference sample
+# represent the same biological sample, they should be combined 
+# before running MuSiC. Do not treat technical fractions as
+# independent biological replicates.
+
+
+############################
+# 6. FUNCTION TO RUN MUSIC
+############################
+
+
+run_music <- function(age, level = c("tissue", "cluster")) {
+  
+  level <- match.arg(level)
+  
+  message(
+    "\n----------------------------------------\n",
+    "Running MuSiC: ", age, " / ", level,
+    "\n----------------------------------------"
+  )
+  
+  # Load prepared reference
+  cnt <- references[[age]]$counts
+  md  <- references[[age]]$metadata
+  
+  # Check cell alignment before modifying metadata
+  stopifnot(identical(colnames(cnt), rownames(md)))
+  
+  # --------------------------------------------------
+  # 1. Prepare biological reference sample IDs
+  # --------------------------------------------------
+  
+  # Preserve original library IDs
+  md$original_sample_id <- as.character(
+    md[[reference_sample_col]]
+  )
+  
+  # Remove H/L suffix to combine technical loading
+  # concentration libraries from the same biological sample
+  md$sample_id <- sub(
+    "-[HL]$",
+    "",
+    md$original_sample_id
+  )
+  
+  # Verify biological sample IDs
+  message("\nBiological reference sample IDs:")
+  print(table(md$sample_id))
+  
+  expected_samples <- if (age == "3d") {
+    c("TC1-72", "TC4-72", "TC5-S13A")
+  } else {
+    c("TC4-120", "TC5-S15A", "TC7-S23A")
+  }
+  
+  observed_samples <- unique(md$sample_id)
+  
+  if (!setequal(observed_samples, expected_samples)) {
+    stop(
+      "Unexpected biological reference sample IDs for ",
+      age, ". Observed: ",
+      paste(sort(observed_samples), collapse = ", ")
+    )
+  }
+  
+  # --------------------------------------------------
+  # 2. Select grouping variable
+  # --------------------------------------------------
+  
+  if (level == "tissue") {
+    
+    md$tissue_class <- as.character(
+      md[[reference_tissue_col]]
+    )
+    
+    label_col <- "tissue_class"
+    
+  } else {
+    
+    md$cluster_label <- as.character(
+      md[[reference_cluster_col]]
+    )
+    
+    label_col <- "cluster_label"
+  }
+  
+  # --------------------------------------------------
+  # 3. Remove cells with missing annotations
+  # --------------------------------------------------
+  
+  valid_cells <- (
+    !is.na(md[[label_col]]) &
+      md[[label_col]] != "" &
+      !is.na(md$sample_id) &
+      md$sample_id != ""
+  )
+  
+  md <- md[valid_cells, , drop = FALSE]
+  cnt <- cnt[, rownames(md), drop = FALSE]
+  
+  # Confirm cell alignment
+  stopifnot(identical(colnames(cnt), rownames(md)))
+  
+  # --------------------------------------------------
+  # 4. Report group sizes
+  # --------------------------------------------------
+  
+  message("\nReference group sizes before subsampling:")
+  
+  print(
+    sort(
+      table(md[[label_col]]),
+      decreasing = TRUE
+    )
+  )
+  
+  message("\nCells by biological reference sample:")
+  print(table(md$sample_id))
+  
+  # --------------------------------------------------
+  # 5. Stratified subsampling
+  # --------------------------------------------------
+  
+  # Sample within each cell type/cluster AND biological
+  # reference sample. H/L libraries are now grouped together.
+  
+  md$subsample_group <- interaction(
+    md[[label_col]],
+    md$sample_id,
+    drop = TRUE
+  )
+  
+  groups <- split(
+    rownames(md),
+    md$subsample_group
+  )
+  
+  keep_cells <- unlist(
+    lapply(groups, function(cell_names) {
+      
+      if (length(cell_names) > max_cells_per_group) {
+        sample(cell_names, max_cells_per_group)
+      } else {
+        cell_names
+      }
+      
+    }),
+    use.names = FALSE
+  )
+  
+  md <- md[keep_cells, , drop = FALSE]
+  cnt <- cnt[, keep_cells, drop = FALSE]
+  
+  md$subsample_group <- NULL
+  
+  message(
+    "\nCells retained after stratified subsampling: ",
+    ncol(cnt)
+  )
+  
+  message("\nCells per biological reference sample after subsampling:")
+  print(table(md$sample_id))
+  
+  # Confirm cell alignment
+  stopifnot(identical(colnames(cnt), rownames(md)))
+  
+  # --------------------------------------------------
+  # 6. Match genes between bulk and reference
+  # --------------------------------------------------
+  
+  bulk_mat <- bulk_data[[age]]$counts
+  
+  common_genes <- intersect(
+    rownames(bulk_mat),
+    rownames(cnt)
+  )
+  
+  message(
+    "\nShared genes between bulk and reference: ",
+    length(common_genes)
+  )
+  
+  if (length(common_genes) < 1000) {
+    warning(
+      "Fewer than 1,000 shared genes for ",
+      age, " / ", level,
+      ". Check gene ID mapping and reference genes."
+    )
+  }
+  
+  if (length(common_genes) < 100) {
+    stop("Too few shared genes to run MuSiC.")
+  }
+  
+  bulk_use <- bulk_mat[common_genes, , drop = FALSE]
+  cnt_use  <- cnt[common_genes, , drop = FALSE]
+  
+  # --------------------------------------------------
+  # 7. Create SingleCellExperiment
+  # --------------------------------------------------
+  
+  sce <- SingleCellExperiment(
+    assays = list(counts = cnt_use),
+    colData = S4Vectors::DataFrame(md)
+  )
+  
+  # --------------------------------------------------
+  # 8. Run MuSiC
+  # --------------------------------------------------
+  
+  message("\nCalling music_prop()...")
+  
+  music_fit <- MuSiC::music_prop(
+    bulk.mtx = bulk_use,
+    sc.sce = sce,
+    clusters = label_col,
+    samples = "sample_id",
+    verbose = TRUE
+  )
+  
+  
+  # --------------------------------------------------
+  # 9. Extract estimated proportions
+  # --------------------------------------------------
+  
+  # Standard MuSiC returns:
+  # Est.prop.weighted = MuSiC weighted estimates
+  # Est.prop.allgene  = NNLS estimates
+  
+  message("\nMuSiC returned these output components:")
+  print(names(music_fit))
+  
+  est <- music_fit$Est.prop.weighted
+  
+  if (is.null(est)) {
+    stop(
+      "MuSiC did not return Est.prop.weighted for ",
+      age, " / ", level
+    )
+  }
+  
+  est <- as.matrix(est)
+  
+  bulk_samples <- bulk_data[[age]]$coldata$sample_id
+  
+  # Standard MuSiC output is samples in rows,
+  # cell types in columns.
+  if (all(bulk_samples %in% rownames(est))) {
+    
+    est_samples_by_type <- est
+    
+  } else if (all(bulk_samples %in% colnames(est))) {
+    
+    est_samples_by_type <- t(est)
+    
+  } else {
+    
+    stop(
+      "Could not match MuSiC output sample names to bulk samples for ",
+      age, " / ", level,
+      ". Check Est.prop.weighted."
+    )
+  }
+  
+  # Confirm all bulk samples are represented
+  stopifnot(
+    all(bulk_samples %in% rownames(est_samples_by_type))
+  )
+  
+  # Reorder to match bulk metadata
+  est_samples_by_type <- est_samples_by_type[
+    bulk_samples,
+    ,
+    drop = FALSE
+  ]
+  
+  message("\nEstimated proportion matrix:")
+  print(dim(est_samples_by_type))
+  
+  message("\nCell types estimated:")
+  print(colnames(est_samples_by_type))
+  
+  # --------------------------------------------------
+  # 10. Convert to long format
+  # --------------------------------------------------
+  
+  result <- as.data.frame(est_samples_by_type)
+  
+  result$sample_id <- rownames(result)
+  
+  result_long <- result %>%
+    pivot_longer(
+      cols = -sample_id,
+      names_to = "celltype",
+      values_to = "prop"
+    ) %>%
+    mutate(
+      age = age,
+      level = level
+    ) %>%
+    left_join(
+      bulk_data[[age]]$coldata %>%
+        dplyr::select(sample_id, condition),
+      by = "sample_id"
+    )
+  
+  if (anyNA(result_long$condition)) {
+    stop(
+      "Could not match estimated proportions to bulk conditions."
+    )
+  }
+  
+  # --------------------------------------------------
+  # 11. Report model fit
+  # --------------------------------------------------
+  
+  if (!is.null(music_fit$r.squared.full)) {
+    
+    message(
+      "\nMuSiC full-model R-squared:"
+    )
+    
+    print(
+      round(music_fit$r.squared.full, 3)
+    )
+  }
+  
+  message("\nMuSiC completed: ", age, " / ", level)
+  
+  # --------------------------------------------------
+  # 12. Return results
+  # --------------------------------------------------
+  
+  list(
+    proportions = result_long,
+    fit = music_fit
+  )
+  
+}
+
+
+
+############################
+# 7. RUN MUSIC FOR BOTH AGES
+############################
+
+music_results <- list()
+
+for (age in ages) {
+  
+  music_results[[age]] <- list()
+  
+  # Broad tissue-level deconvolution.
+  music_results[[age]]$tissue <- run_music(
+    age = age,
+    level = "tissue"
+  )
+  
+  # Detailed cluster-level deconvolution.
+  music_results[[age]]$cluster <- run_music(
+    age = age,
+    level = "cluster"
+  )
+}
+
+
+############################
+# 8. COMBINE RESULTS
+############################
+
+res_long <- bind_rows(
+  
+  music_results[["3d"]]$tissue$proportions,
+  music_results[["3d"]]$cluster$proportions,
+  music_results[["5d"]]$tissue$proportions,
+  music_results[["5d"]]$cluster$proportions
+  
+)
+
+# Save all estimates.
+write.csv(
+  res_long,
+  file.path(out_dir, "MuSiC_proportions_long.csv"),
+  row.names = FALSE
+)
+
+
+############################
+# 9. NEURAL-ONLY RENORMALIZATION
+############################
+
+# This is a secondary view of the tissue-level estimates.
+# It asks how the neural and glial portions divide up the
+# combined neural + glial estimate.
+#
+# Eye remains a separate tissue and is NOT included here.
+
+neural_tissues <- c("neural", "glial")
+
+res_neural <- res_long %>%
+  dplyr::filter(
+    level == "tissue",
+    celltype %in% neural_tissues
+  ) %>%
+  dplyr::group_by(age, sample_id) %>%
+  dplyr::mutate(
+    neural_total = sum(prop, na.rm = TRUE)
+  ) %>%
+  dplyr::filter(neural_total > 0) %>%
+  dplyr::mutate(
+    prop = prop / neural_total,
+    level = "neural_only"
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(-neural_total)
+
+# Append neural-only estimates
+res_long <- dplyr::bind_rows(
+  res_long,
+  res_neural
+)
+
+# Save all estimates
+write.csv(
+  res_long,
+  file.path(out_dir, "MuSiC_proportions_long.csv"),
+  row.names = FALSE
+)
+
+message("\nNeural-only renormalization completed.")
+
+# Check neural-only proportions sum to 1
+res_neural %>%
+  dplyr::group_by(age, sample_id) %>%
+  dplyr::summarise(
+    total = sum(prop),
+    .groups = "drop"
+  ) %>%
+  print()
+
+
+############################
+# 10. WT VS MUT STATISTICS
+############################
+
+# HT samples are retained in the proportion outputs and plots.
+# These statistical tests specifically compare WT vs MUT.
+
+run_wt_mut_test <- function(df) {
+  
+  df <- df %>%
+    filter(condition %in% c("WT", "MUT")) %>%
+    mutate(condition = droplevels(condition))
+  
+  n_wt <- sum(df$condition == "WT")
+  n_mut <- sum(df$condition == "MUT")
+  
+  if (n_wt < 2 || n_mut < 2) {
+    return(
+      data.frame(
+        n_WT = n_wt,
+        n_MUT = n_mut,
+        mean_WT = if (n_wt > 0) mean(df$prop[df$condition == "WT"]) else NA_real_,
+        mean_MUT = if (n_mut > 0) mean(df$prop[df$condition == "MUT"]) else NA_real_,
+        p_welch = NA_real_,
+        p_wilcox = NA_real_
+      )
+    )
+  }
+  
+  wt <- df$prop[df$condition == "WT"]
+  mut <- df$prop[df$condition == "MUT"]
+  
+  p_welch <- tryCatch(
+    t.test(wt, mut)$p.value,
+    error = function(e) NA_real_
+  )
+  
+  p_wilcox <- tryCatch(
+    wilcox.test(wt, mut, exact = FALSE)$p.value,
+    error = function(e) NA_real_
+  )
+  
+  data.frame(
+    n_WT = n_wt,
+    n_MUT = n_mut,
+    mean_WT = mean(wt, na.rm = TRUE),
+    mean_MUT = mean(mut, na.rm = TRUE),
+    p_welch = p_welch,
+    p_wilcox = p_wilcox
+  )
+}
+
+
+stats <- res_long %>%
+  filter(condition %in% c("WT", "MUT")) %>%
+  group_by(age, level, celltype) %>%
+  group_modify(~ run_wt_mut_test(.x)) %>%
+  ungroup() %>%
+  group_by(age, level) %>%
+  mutate(
+    p_welch_adj = p.adjust(p_welch, method = "BH"),
+    p_wilcox_adj = p.adjust(p_wilcox, method = "BH")
+  ) %>%
+  ungroup()
+
+write.csv(
+  stats,
+  file.path(out_dir, "MuSiC_WT_vs_MUT_stats.csv"),
+  row.names = FALSE
+)
+
+
+
+############################
+# 11. SAVE INDIVIDUAL AGE/LEVEL TABLES
+############################
+
+for (age in ages) {
+  
+  for (level in c("tissue", "cluster")) {
+    
+    out <- res_long %>%
+      filter(
+        age == !!age,
+        level == !!level
+      )
+    
+    write.csv(
+      out,
+      file.path(
+        out_dir,
+        paste0("MuSiC_", age, "_", level, "_proportions.csv")
+      ),
+      row.names = FALSE
+    )
+  }
+}
